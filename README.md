@@ -23,7 +23,7 @@ pi install git:github.com/edxeth/pi-subagents
 - named subagents instead of ad-hoc prompt blobs
 - async execution by default, with graceful parent turn stops after async launches
 - sync execution when the parent truly needs to wait
-- interactive foreground children and headless background children
+- headless background children — no terminal multiplexer required
 - explicit `wait`, `join`, and `detach` semantics
 - resumable child sessions through `caller_ping` and `subagent_resume`
 - child outputs delivered to the parent via final assistant message (plus built-in `write`/`read` for large payloads)
@@ -83,6 +83,8 @@ This package leans heavily on frontmatter. Agent files are not just prompt wrapp
 | `description` | unset | Human-readable description; also used for ambient routing | Write one short, sharp line if you want the parent to discover and route to it well |
 | `enabled` | `true` | Hides the agent from discovery and blocks launch when `false` | Disable agents without deleting them |
 | `model` | pi default | Sets the model for that agent | Pin a model when the role needs a specific speed/quality tradeoff |
+| `provider` | unset | Sets the provider for the model (disambiguates when a model id exists across providers) | Use when the model id alone is ambiguous |
+| `model-override` | `true` | Whether the tool-call `model`/`provider` fields can override the definition's model | Set `false` to lock the definition model so callers cannot change it |
 | `thinking` | model default | Sets pi thinking level | Raise it for scouts/reviewers, lower it for cheap utility agents |
 | `cwd` | parent cwd | Default working directory for the child | Use for role directories, monorepo packages, or project-specific specialists |
 | `extensions` | unset | Comma-separated extension allowlist for child launch; if unset, child loads all extensions | Use to keep child agents off extensions |
@@ -96,8 +98,33 @@ This package leans heavily on frontmatter. Agent files are not just prompt wrapp
 | `session-mode` | `lineage-only` | Session seeding mode: `standalone`, `lineage-only`, or `fork` | Use the default `lineage-only` for a clean child that is still recorded as descended from the parent, `standalone` only for a clean unrelated child, and `fork` when the child needs the full parent context branch |
 | `spawning` | `false` | Allows or denies subagent-spawning tools | Set `true` only for coordinators that should launch other subagents |
 | `async` | `true` | `true`: parent does not wait. `false`: parent waits. | Use `async: false` only when the parent needs the result before continuing |
-| `mode` | `interactive` | `interactive` pane or `background` headless child | Use `background` for autonomous work; keep `interactive` when visibility matters |
 | `timeout` | unset | Background timeout in seconds | Use only for background agents that should never run forever |
+| `env` | unset | Newline-separated KEY=value pairs injected into the child process; user vars override auto-generated ones | Use to route the child to a separate config dir (e.g. `PI_CODING_AGENT_DIR=~/other/.pi/agent`) or pass other runtime environment variables |
+
+Export `mode` is deprecated and ignored; all subagents run as background processes.
+
+#### How model selection works
+
+The subagent tool accepts `model` and `provider` fields. Resolution follows this precedence:
+
+1. **No model arg, no definition model** → parent model (no `--model` flag, pi uses its default)
+2. **No model arg, definition has model** → definition model is used
+3. **Model arg + definition model** → tool arg overrides the definition, **unless** the definition sets `model-override: false`
+4. **Model arg, no definition model** → tool arg is used
+
+Both `model` and `provider` are passed through to pi's own model resolution (`--model` and `--provider` flags), which handles exact matching, bare ids, and fuzzy names.
+
+The ambient subagent catalog includes an `Available models` line listing all authenticated `provider/modelId` pairs. The LLM uses this to translate user intent ("review with a GPT subagent", "use the latest DeepSeek") into the correct `model` and `provider` field values.
+
+Set `model-override: false` in an agent definition to lock its model so that callers cannot override it:
+
+```md
+---
+name: scout
+model: anthropic/claude-haiku-4-5
+model-override: false
+---
+```
 
 #### How `session-mode` works
 
@@ -163,8 +190,7 @@ Important details:
 
 ### Practical presets
 
-- **Scout / reviewer / analyzer**: `mode: background`, `auto-exit: true`
-- **Interactive specialist**: `mode: interactive`, usually no `auto-exit`
+- **Scout / reviewer / analyzer**: `auto-exit: true`
 - **Coordinator agent**: `spawning: true`
 - **Sync gatekeeper**: `async: false`
 - **Monorepo role agent**: `cwd: ./packages/...`
@@ -178,26 +204,13 @@ That gist shows the intended shape: sharp role, explicit contract, minimal ambig
 
 ## How subagents behave
 
-A child can run in one of two ways.
-
-### Interactive
-
-The child gets its own pane or surface.
-
-Use this when you want visibility, live steering, or just prefer seeing the work happen.
-
-Supported backends:
-
-- [cmux](https://github.com/manaflow-ai/cmux)
-- [tmux](https://github.com/tmux/tmux)
-- [zellij](https://zellij.dev)
-- [WezTerm](https://wezfurlong.org/wezterm/)
+All subagents run as headless background `pi -p` processes. No terminal multiplexer is required.
 
 ### Background
 
 The child runs headlessly as its own `pi -p` process.
 
-Use this for scouts, reviewers, analyzers, and other autonomous workers that do not need a pane.
+Use this for scouts, reviewers, analyzers, and other autonomous workers.
 
 ### Async, sync, wait, and join
 
@@ -214,7 +227,7 @@ Successful async launches request graceful tool-batch termination, so Pi returns
 
 Because there is no single sane policy for all agents.
 
-A codebase scout should usually run autonomously and get out of the way. A reviewer may need sync behavior. A long-running background worker may need a timeout. An interactive child may need to stay open after user takeover instead of auto-exiting. A parent may want to cancel one child and abandon another.
+A codebase scout should usually run autonomously and get out of the way. A reviewer may need sync behavior. A long-running background worker may need a timeout. A parent may want to cancel one child and abandon another.
 
 This package exposes those differences instead of pretending they are the same thing.
 
@@ -264,7 +277,7 @@ These are the ones worth knowing.
 
 ### Core runtime
 
-- `PI_SUBAGENT_MUX` — force the mux backend: `cmux`, `tmux`, `zellij`, or `wezterm`
+- `PI_SUBAGENT_MUX` — legacy; no longer used by subagent launches (all subagents run headless)
 - `PI_CODING_AGENT_DIR` — override the global pi agent config root
 - `PI_SUBAGENT_DISABLE_AMBIENT_AWARENESS` — disable the hidden top-level subagent catalog
 - `PI_SUBAGENT_DISABLE_COORDINATOR_ONLY_TURN` — opt out of the default graceful parent turn stop after async launches; set to `1` only when you want the parent free to continue after spawning children
@@ -272,8 +285,8 @@ These are the ones worth knowing.
 - `PI_ARTIFACT_PROJECT_ROOT` — override the internal scratch directory root; default is `~/.pi/history/<project>/artifacts/<session-id>/...`. You don't normally need to touch this.
 - `PI_SUBAGENT_SHELL_READY_DELAY_MS` — override the interactive shell startup delay before sending a child command (default `500`)
 - `PI_SUBAGENT_ENABLE_SET_TAB_TITLE` — opt in to registering the `set_tab_title` tool
-- `PI_SUBAGENT_RENAME_TMUX_WINDOW` — opt in to tmux window renaming
-- `PI_SUBAGENT_RENAME_TMUX_SESSION` — opt in to tmux session renaming
+- `PI_SUBAGENT_RENAME_TMUX_WINDOW` — legacy; no longer used by subagent launches
+- `PI_SUBAGENT_RENAME_TMUX_SESSION` — legacy; no longer used by subagent launches
 
 ### Runtime-managed internals
 

@@ -20,19 +20,9 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import {
-	isMuxAvailable,
-	muxSetupHint,
-	createSurface,
-	sendCommand,
-	sendShellCommand,
-	interruptSurface,
-	pollForExit,
 	consumeSubagentExitSignal,
-	closeSurface,
+	interruptSurface,
 	shellEscape,
-	exitStatusVar,
-	renameCurrentTab,
-	renameWorkspace,
 } from "./mux.ts";
 import {
 	getEntries,
@@ -86,7 +76,13 @@ const SubagentParams = Type.Object({
 	model: Type.Optional(
 		Type.String({
 			description:
-				"Model override. Ignored when agent is selected; frontmatter wins.",
+				"Model for the subagent. Accepts provider/modelId, bare model id, or a fuzzy name (e.g. 'haiku', 'GPT', 'deepseek v4'). The ambient model catalog shows available models. Ignored when the agent definition sets model-override: false.",
+		}),
+	),
+	provider: Type.Optional(
+		Type.String({
+			description:
+				"Provider for the subagent model. Use to disambiguate when the model id alone is not unique (e.g. 'deepseek-v4' exists on multiple providers). Ignored when the agent definition sets model-override: false.",
 		}),
 	),
 	skills: Type.Optional(
@@ -111,12 +107,6 @@ const SubagentParams = Type.Object({
 		Type.Boolean({
 			description:
 				"Force a full-context fork for this spawn. When present, it overrides the agent default session seeding mode.",
-		}),
-	),
-	background: Type.Optional(
-		Type.Boolean({
-			description:
-				"Run headlessly without a terminal pane. Ignored when agent is selected; frontmatter wins.",
 		}),
 	),
 	async: Type.Optional(
@@ -202,6 +192,8 @@ const SubagentDetachParams = Type.Object({
 interface AgentDefaults {
 	enabled?: boolean;
 	model?: string;
+	provider?: string;
+	modelOverride?: boolean;
 	tools?: string;
 	skills?: string;
 	extensions?: string;
@@ -211,6 +203,7 @@ interface AgentDefaults {
 	autoExit?: boolean;
 	systemPromptMode?: "append" | "replace";
 	cwd?: string;
+	env?: Record<string, string>;
 	cwdBase?: string;
 	path?: string;
 	body?: string;
@@ -288,6 +281,66 @@ export function getAgentConfigDir(): string {
 	return process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 }
 
+/**
+ * Parse an `env:` block from frontmatter. The value can be:
+ * - a single-line map:  `env: KEY=val, KEY2=val2`
+ * - a multi-line block: `env:\n  KEY=val\n  KEY2=val2`
+ * - an explicit pipe:   `env: |\n  KEY=val\n  # comment\n  KEY2=val2`
+ */
+export function expandEnvTildeForTest(value: string): string {
+	return expandEnvTilde(value);
+}
+
+function expandEnvTilde(value: string): string {
+	if (value === "~") return homedir();
+	if (value.startsWith("~/")) return join(homedir(), value.slice(2));
+	if (value.startsWith("~\\")) return join(homedir(), value.slice(2));
+	return value;
+}
+
+export function parseEnvFrontmatterForTest(frontmatter: string): Record<string, string> | undefined {
+	return parseEnvFrontmatter(frontmatter);
+}
+
+function parseEnvFrontmatter(frontmatter: string): Record<string, string> | undefined {
+	const lines = frontmatter.split(/\r?\n/);
+	const startIdx = lines.findIndex((line) => line.startsWith("env:"));
+	if (startIdx === -1) return undefined;
+
+	const afterColon = lines[startIdx].slice(4).trim();
+
+	// Single-line inline value: env: KEY=val, KEY2=val2
+	if (afterColon && afterColon !== "|") {
+		const entries = afterColon
+			.split(",")
+			.map((s) => s.trim())
+			.filter(Boolean);
+		return parseEnvLines(entries);
+	}
+
+	// Multi-line block: gather indented lines after the env: line
+	const envLines: string[] = [];
+	for (let i = startIdx + 1; i < lines.length; i++) {
+		const line = lines[i];
+		if (line.length > 0 && !/^[ \t]/.test(line)) break;
+		envLines.push(line.trim());
+	}
+	return parseEnvLines(envLines);
+}
+
+function parseEnvLines(lines: string[]): Record<string, string> | undefined {
+	const env: Record<string, string> = {};
+	for (const line of lines) {
+		if (!line || line.startsWith("#")) continue;
+		const idx = line.indexOf("=");
+		if (idx <= 0) continue;
+		const key = line.slice(0, idx).trim();
+		const value = expandEnvTilde(line.slice(idx + 1).trim());
+		if (key) env[key] = value;
+	}
+	return Object.keys(env).length > 0 ? env : undefined;
+}
+
 function parseAgentDefinition(
 	path: string,
 	source: "project" | "global",
@@ -315,6 +368,9 @@ function parseAgentDefinition(
 	const timeoutRaw = get("timeout");
 	const systemPromptRaw = get("system-prompt");
 	const extensionsRaw = get("extensions");
+	const modelOverrideRaw = get("model-override");
+	const providerRaw = get("provider");
+	const env = parseEnvFrontmatter(frontmatter);
 	const body = content.replace(/^---\n[\s\S]*?\n---\n*/, "").trim();
 	return {
 		name: get("name") ?? basename(path, ".md"),
@@ -328,6 +384,8 @@ function parseAgentDefinition(
 		extensions: extensionsRaw,
 		thinking: get("thinking"),
 		denyTools: get("deny-tools"),
+		modelOverride: modelOverrideRaw != null ? modelOverrideRaw === "true" : undefined,
+		provider: providerRaw,
 		spawning: spawningRaw != null ? spawningRaw === "true" : false,
 		autoExit: autoExitRaw != null ? autoExitRaw === "true" : undefined,
 		systemPromptMode:
@@ -349,6 +407,7 @@ function parseAgentDefinition(
 		async: asyncRaw != null ? asyncRaw === "true" : undefined,
 		blocking: blockingRaw != null ? blockingRaw === "true" : undefined,
 		noContextFiles: noContextFilesRaw != null ? noContextFilesRaw === "true" : undefined,
+		env,
 		noSession: noSessionRaw != null ? noSessionRaw === "true" : undefined,
 		mode:
 			modeRaw === "background" || modeRaw === "interactive"
@@ -394,6 +453,18 @@ function getAmbientCatalogEntries(baseCwd = process.cwd()): SubagentCatalogEntry
 		}));
 }
 
+function getAvailableModelIdentifiers(modelRegistry: unknown): string[] {
+	if (!modelRegistry || typeof modelRegistry !== "object") return [];
+	const registry = modelRegistry as { getAvailable?(): Array<{ id: string; provider: string; name: string }> };
+	if (typeof registry.getAvailable !== "function") return [];
+	try {
+		const models = registry.getAvailable();
+		return models.map((m) => `${m.provider}/${m.id}`).sort();
+	} catch {
+		return [];
+	}
+}
+
 function isAmbientAwarenessDisabled(): boolean {
 	return process.env.PI_SUBAGENT_DISABLE_AMBIENT_AWARENESS === "1";
 }
@@ -406,39 +477,51 @@ function getSessionModeMemoryLabel(sessionMode: SubagentSessionMode): string {
 	return sessionMode === "fork" ? "forked context" : "isolated context";
 }
 
-function renderSubagentCatalogReminder(entries: SubagentCatalogEntry[]): string {
+function renderSubagentCatalogReminder(entries: SubagentCatalogEntry[], availableModels?: string[]): string {
 	const lines = entries.map((entry) => {
 		const modeTag = entry.mode === "background" ? " (background)" : "";
 		return `- ${entry.name}${modeTag} [${getSessionModeMemoryLabel(entry.sessionMode)}] — ${entry.description}`;
 	});
-	const body = [
+	const modelLine = availableModels && availableModels.length > 0
+		? `Available models: ${availableModels.join(", ")}`
+		: undefined;
+	const modelNote = modelLine
+		? `The subagent model field accepts provider/modelId, bare model id, or a fuzzy name (e.g. 'haiku', 'GPT', 'deepseek v4'). Use the provider field to disambiguate when a model id is not unique.`
+		: undefined;
+	const bodyParts = [
 		"Available named subagents:",
 		...lines,
+	];
+	if (modelLine) bodyParts.push(modelLine);
+	if (modelNote) bodyParts.push(modelNote);
+	bodyParts.push(
 		"Memory label rule: isolated context means the subagent starts a fresh chat and cannot see this conversation, so write a self-contained task with objective, relevant facts/files, constraints, and expected output. forked context means the subagent continues from this conversation on a new branch, so give goal, boundary, and expected output without re-explaining everything.",
 		"Any newer catalog snapshot supersedes older catalog snapshots. Use subagent explicitly.",
 		"Launch independent children in parallel whenever possible; to do that, use a single message with multiple subagent tool calls.",
-	].join("\n");
+	);
+	const body = bodyParts.join("\n");
 	return `<system-reminder>\n${body}\n</system-reminder>`;
 }
 
-export function renderSubagentCatalogReminderForTest(entries: SubagentCatalogEntry[]) {
-	return renderSubagentCatalogReminder(entries);
+export function renderSubagentCatalogReminderForTest(entries: SubagentCatalogEntry[], availableModels?: string[]) {
+	return renderSubagentCatalogReminder(entries, availableModels);
 }
 
-function getSubagentCatalogSignature(entries: SubagentCatalogEntry[]): string {
-	return JSON.stringify(
-		entries.map((entry) => ({
+function getSubagentCatalogSignature(entries: SubagentCatalogEntry[], availableModels?: string[]): string {
+	return JSON.stringify({
+		entries: entries.map((entry) => ({
 			name: entry.name,
 			source: entry.source,
 			mode: entry.mode,
 			sessionMode: entry.sessionMode,
 			description: entry.description,
 		})),
-	);
+		availableModels: availableModels && availableModels.length > 0 ? availableModels : null,
+	});
 }
 
-export function getSubagentCatalogSignatureForTest(entries: SubagentCatalogEntry[]) {
-	return getSubagentCatalogSignature(entries);
+export function getSubagentCatalogSignatureForTest(entries: SubagentCatalogEntry[], availableModels?: string[]) {
+	return getSubagentCatalogSignature(entries, availableModels);
 }
 
 export function loadAgentDefaults(
@@ -609,30 +692,6 @@ export function shouldReapStableTerminalSummaryForTest(
 	return shouldReapStableTerminalSummary(running);
 }
 
-function muxUnavailableResult(kind: "subagents" | "tab-title" = "subagents") {
-	if (kind === "tab-title") {
-		return {
-			content: [
-				{
-					type: "text" as const,
-					text: `Terminal multiplexer not available. ${muxSetupHint()}`,
-				},
-			],
-			details: { error: "mux not available" },
-		};
-	}
-
-	return {
-		content: [
-			{
-				type: "text" as const,
-				text: `Subagents require a supported terminal multiplexer. ${muxSetupHint()}`,
-			},
-		],
-		details: { error: "mux not available" },
-	};
-}
-
 /**
  * Build the artifact directory path for the current session.
  * Used internally for task delivery, activity files, and launch scripts:
@@ -773,6 +832,7 @@ let pendingAmbientCatalogReminder: {
 	signature: string;
 	content: string;
 	entries: SubagentCatalogEntry[];
+	availableModels?: string[];
 	supersedes?: true;
 } | null = null;
 
@@ -1182,6 +1242,14 @@ function getDefaultSessionDirFor(cwd: string, agentConfigDir: string): string {
 	return sessionDir;
 }
 
+function resolveSubagentConfigDirFromEnv(agentDefs: AgentDefaults | null): string | null {
+	const explicitDir = agentDefs?.env?.PI_CODING_AGENT_DIR;
+	if (!explicitDir) return null;
+	// Expand tilde if it snuck through unexpanded (belt-and-suspenders)
+	const resolved = expandEnvTilde(explicitDir);
+	return existsSync(resolved) ? resolved : null;
+}
+
 function resolveSubagentRuntimePaths(
 	params: Partial<SubagentParamsInput>,
 	agentDefs: AgentDefaults | null,
@@ -1191,7 +1259,8 @@ function resolveSubagentRuntimePaths(
 	const rawCwd = params.cwd ?? agentDefs?.cwd ?? null;
 	const cwdBase = params.cwd ? parentCwd : (agentDefs?.cwdBase ?? parentCwd);
 	const effectiveCwd = rawCwd ? resolveSubagentCwd(rawCwd, cwdBase) : null;
-	const localAgentConfigDir = resolveSubagentConfigDir(rawCwd, cwdBase);
+	const localAgentConfigDirFromEnv = resolveSubagentConfigDirFromEnv(agentDefs);
+	const localAgentConfigDir = localAgentConfigDirFromEnv ?? resolveSubagentConfigDir(rawCwd, cwdBase);
 	const effectiveAgentConfigDir = localAgentConfigDir ?? getAgentConfigDir();
 	const targetCwdForSession = effectiveCwd ?? parentCwd;
 	return {
@@ -1330,6 +1399,23 @@ export function resolveSubagentNoSessionForTest(agentDefs: AgentDefaults | null)
 	return resolveSubagentNoSession(agentDefs);
 }
 
+function resolveEffectiveModel(
+	params: Partial<SubagentParamsInput>,
+	agentDefs: AgentDefaults | null,
+): { model?: string; provider?: string } {
+	if (agentDefs?.modelOverride === false && agentDefs?.model) {
+		return { model: agentDefs.model, provider: agentDefs.provider };
+	}
+	return { model: params.model ?? agentDefs?.model, provider: params.provider ?? agentDefs?.provider };
+}
+
+export function resolveEffectiveModelForTest(
+	params: Partial<SubagentParamsInput>,
+	agentDefs: AgentDefaults | null,
+) {
+	return resolveEffectiveModel(params, agentDefs);
+}
+
 function isSchemeLikePath(value: string): boolean {
 	return /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value) && !/^[a-zA-Z]:[\\/]/.test(value);
 }
@@ -1363,11 +1449,14 @@ function enforceAgentFrontmatter(
 	params: SubagentParamsInput,
 	agentDefs: AgentDefaults | null,
 ): SubagentParamsInput {
+	const { model, provider } = resolveEffectiveModel(params, agentDefs);
 	return {
 		name: params.name,
 		task: params.task,
 		title: params.title,
 		agent: params.agent,
+		model,
+		provider,
 		fork: params.fork,
 		async: resolveSubagentAsync(params, agentDefs),
 		blocking: resolveSubagentBlocking(params, agentDefs),
@@ -2404,11 +2493,13 @@ interface SubagentLaunchContext {
 		getSessionId(): string;
 	};
 	cwd: string;
+	modelRegistry?: unknown;
 }
 
 interface PreparedSubagentLaunch {
 	agentDefs: AgentDefaults | null;
 	effectiveModel?: string;
+	effectiveProvider?: string;
 	effectiveThinking?: string;
 	effectiveModelRef?: string;
 	effectiveTools?: string;
@@ -2429,7 +2520,7 @@ function prepareSubagentLaunch(
 	const agentDefs = params.agent
 		? loadAgentDefaults(params.agent, params.cwd, ctx.cwd)
 		: null;
-	const effectiveModel = params.model ?? agentDefs?.model;
+	const { model: effectiveModel, provider: effectiveProvider } = resolveEffectiveModel(params, agentDefs);
 	const effectiveTools = params.tools ?? agentDefs?.tools;
 	const effectiveSkills = params.skills ?? agentDefs?.skills;
 	const effectiveThinking = agentDefs?.thinking;
@@ -2459,6 +2550,7 @@ function prepareSubagentLaunch(
 	return {
 		agentDefs,
 		effectiveModel,
+		effectiveProvider,
 		effectiveThinking,
 		effectiveModelRef,
 		effectiveTools,
@@ -2478,6 +2570,10 @@ function getPreparedModel(prepared: PreparedSubagentLaunch): string | undefined 
 	return prepared.effectiveThinking
 		? `${prepared.effectiveModel}:${prepared.effectiveThinking}`
 		: prepared.effectiveModel;
+}
+
+function getPreparedProvider(prepared: PreparedSubagentLaunch): string | undefined {
+	return prepared.effectiveProvider;
 }
 
 function getPreparedSkillList(prepared: PreparedSubagentLaunch): string[] {
@@ -2653,6 +2749,17 @@ function getPreparedRoleBlock(prepared: PreparedSubagentLaunch): string {
 		: "";
 }
 
+/**
+ * Build child process env vars. Merges in this order:
+ * 1. Auto-detected config (PI_CODING_AGENT_DIR from cwd, parent env fallback)
+ * 2. Auto-generated subagent vars (PI_DENY_TOOLS, PI_SUBAGENT_EXTENSIONS, etc.)
+ * 3. Frontmatter env vars (override 1-2; set env: in the agent definition)
+ * 4. Final hardcoded subagent vars (PI_SUBAGENT_NAME, PI_SUBAGENT_AGENT,
+ *    PI_SUBAGENT_PARENT_SESSION, PI_SUBAGENT_SESSION_TITLE, PI_ARTIFACT_PROJECT_ROOT)
+ *
+ * If you need to override the subagent runtime vars (5), use PI_SUBAGENT_* env vars
+ * in the agent definition env block - they are merged before the hardcoded set.
+ */
 function getBaseSubagentEnvVars(
 	prepared: PreparedSubagentLaunch,
 	params: SubagentParamsInput,
@@ -2666,6 +2773,9 @@ function getBaseSubagentEnvVars(
 	if (prepared.denySet.size > 0) envVars.PI_DENY_TOOLS = [...prepared.denySet].join(",");
 	if (prepared.effectiveExtensions !== undefined) {
 		envVars.PI_SUBAGENT_EXTENSIONS = prepared.effectiveExtensions.join(",");
+	}
+	if (prepared.agentDefs?.env) {
+		Object.assign(envVars, prepared.agentDefs.env);
 	}
 	envVars.PI_SUBAGENT_NAME = params.name;
 	if (params.agent) envVars.PI_SUBAGENT_AGENT = params.agent;
@@ -2725,6 +2835,11 @@ async function launchBackgroundSubagent(
 		args.push("--model", model);
 	}
 
+	const provider = getPreparedProvider(prepared);
+	if (provider) {
+		args.push("--provider", provider);
+	}
+
 	if (resolveSubagentNoContextFiles(prepared.agentDefs)) {
 		args.push("--no-context-files");
 	}
@@ -2782,6 +2897,8 @@ async function launchBackgroundSubagent(
 		sessionFile: prepared.subagentSessionFile,
 		launchEntryCount,
 		modelContextWindow: resolveModelContextWindow(prepared.effectiveModelRef),
+		launchModel: prepared.effectiveModel,
+		launchProvider: prepared.effectiveProvider,
 	};
 	const rememberTail = (current: string | undefined, chunk: Buffer | string) =>
 		`${current ?? ""}${chunk.toString()}`.slice(-4000);
@@ -2999,6 +3116,11 @@ async function launchSubagent(
 		parts.push("--model", shellEscape(model));
 	}
 
+	const provider = getPreparedProvider(prepared);
+	if (provider) {
+		parts.push("--provider", shellEscape(provider));
+	}
+
 	if (resolveSubagentNoContextFiles(prepared.agentDefs)) {
 		parts.push("--no-context-files");
 	}
@@ -3081,6 +3203,8 @@ async function launchSubagent(
 		sessionFile: prepared.subagentSessionFile,
 		launchEntryCount,
 		modelContextWindow: resolveModelContextWindow(prepared.effectiveModelRef),
+		launchModel: prepared.effectiveModel,
+		launchProvider: prepared.effectiveProvider,
 		doneSentinelFile,
 	};
 
@@ -3365,8 +3489,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		if (ctx.sessionManager.getHeader()?.parentSession) return;
 
 		const entries = getAmbientCatalogEntries(ctx.cwd);
-		const signature = getSubagentCatalogSignature(entries);
-		if (entries.length === 0) {
+		const availableModels = getAvailableModelIdentifiers(ctx.modelRegistry);
+		const signature = getSubagentCatalogSignature(entries, availableModels);
+		if (entries.length === 0 && availableModels.length === 0) {
 			if (event.reason === "reload") pendingAmbientCatalogReminder = null;
 			lastAmbientCatalogSignature = null;
 			return;
@@ -3379,8 +3504,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
 		pendingAmbientCatalogReminder = {
 			signature,
-			content: renderSubagentCatalogReminder(entries),
+			content: renderSubagentCatalogReminder(entries, availableModels.length > 0 ? availableModels : undefined),
 			entries,
+			availableModels: availableModels.length > 0 ? availableModels : undefined,
 			supersedes: event.reason === "reload" ? true : undefined,
 		};
 	});
@@ -3479,7 +3605,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 				"Terminology: async means the parent agent does not wait for the child; sync means the parent waits for the child before continuing. " +
 				"CRITICAL parallel-launch rule: when a task calls for multiple independent subagents, emit every independent subagent tool call in the same assistant message/tool-call batch before waiting, reading results, or replying. Do not serialize independent subagent launches one at a time, even when some named agents are sync; the runtime will handle their sync/async launch policy after the launch batch is emitted. " +
 				"Keep launches explicit and use one subagent tool call per child. Use exact catalog names in the agent field. If the user names several agents, launch each named agent exactly once; do not reuse one agent as a substitute for another. " +
-				"Interactive agents run in panes; background agents run headlessly; named-agent frontmatter is authoritative for runtime settings, and call-time duplicates for named agents are ignored instead of overriding it. " +
+				"All subagents run headlessly as background processes; named-agent frontmatter is authoritative for runtime settings, and call-time duplicates for named agents are ignored instead of overriding it. " +
 				"Before calling subagent, translate the user's request into the child task; do not change the work based on the agent name. Use the catalog/list memory label only to decide context: isolated context starts a fresh chat, so write a self-contained task with objective, relevant facts/files, constraints, and expected output; forked context continues this conversation on a new branch, so give goal, boundary, and expected output without re-explaining everything. " +
 				"Handle trivial single-file reads, quick direct answers, and tiny one-shot edits yourself instead of delegating. " +
 				"Delegation ownership rule: after launching subagents, the parent may continue only with explicitly non-overlapping parent-owned work. Do not redo delegated work. If no safe independent work is clear, end the response and let async results arrive by steer. Ask the user only when there is a plausible next step but ownership is ambiguous. Use subagent_wait/subagent_join only for explicit sync gates or short non-blocking status probes. " +
@@ -3526,41 +3652,17 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 					};
 				}
 
-				// Resolve mode: agent frontmatter > interactive (default). Parent overrides are ignored when an agent is selected.
-				const isBackground =
-					effectiveParams.background ??
-					(agentDefs?.mode === "background" ? true : false);
-
-
-				let running: RunningSubagent;
-
-				if (isBackground) {
-					// Background mode — no mux required, headless child process
-					running = await launchBackgroundSubagent(effectiveParams, ctx);
-					const watcherAbort = new AbortController();
-					running.abortController = watcherAbort;
-					running.completionPromise = watchBackgroundSubagent(
-						running,
-						AbortSignal.any([watcherAbort.signal, getModuleAbortSignal()]),
-						agentDefs?.timeout,
-					);
-					startWidgetRefresh();
-					wireSubagentSteerBack(pi, running, running.completionPromise);
-				} else {
-					// Interactive mode — requires a terminal multiplexer
-					if (!isMuxAvailable()) {
-						return muxUnavailableResult("subagents");
-					}
-					running = await launchSubagent(effectiveParams, ctx);
-					const watcherAbort = new AbortController();
-					running.abortController = watcherAbort;
-					running.completionPromise = watchSubagent(
-						running,
-						AbortSignal.any([watcherAbort.signal, getModuleAbortSignal()]),
-					);
-					startWidgetRefresh();
-					wireSubagentSteerBack(pi, running, running.completionPromise);
-				}
+				// All subagents run headlessly as background child processes.
+				const running = await launchBackgroundSubagent(effectiveParams, ctx);
+				const watcherAbort = new AbortController();
+				running.abortController = watcherAbort;
+				running.completionPromise = watchBackgroundSubagent(
+					running,
+					AbortSignal.any([watcherAbort.signal, getModuleAbortSignal()]),
+					agentDefs?.timeout,
+				);
+				startWidgetRefresh();
+				wireSubagentSteerBack(pi, running, running.completionPromise);
 
 				return getLaunchedSubagentResult(running, signal);
 			},
@@ -3895,68 +3997,19 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	// ── set_tab_title tool ──
-	if (shouldRegister("set_tab_title") && isSetTabTitleToolEnabled())
-		pi.registerTool({
-			name: "set_tab_title",
-			label: "Set Tab Title",
-			description:
-				"Update the current tab/window and workspace/session title. Use to show progress during multi-phase workflows " +
-				"(e.g. setup, executing todos, reviewing). Keep titles short and informative.",
-			promptSnippet:
-				"Update the current tab/window and workspace/session title. Use to show progress during multi-phase workflows " +
-				"(e.g. setup, executing todos, reviewing). Keep titles short and informative.",
-			parameters: Type.Object({
-				title: Type.String({
-					description:
-						"New tab title (also applied to workspace/session when supported)",
-				}),
-			}),
-
-			execute: async (_toolCallId, params) => {
-				if (!isMuxAvailable()) {
-					return asSubagentToolResult(muxUnavailableResult("tab-title"));
-				}
-				try {
-					renameCurrentTab(params.title);
-					renameWorkspace(params.title);
-					return asSubagentToolResult({
-						content: [
-							{
-								type: "text" as const,
-								text: `Title set to: ${params.title}`,
-							},
-						],
-						details: { title: params.title },
-					});
-				} catch (err: unknown) {
-					const errorMessage = err instanceof Error ? err.message : String(err);
-					return asSubagentToolResult({
-						content: [
-							{
-								type: "text" as const,
-								text: `Failed to set title: ${errorMessage}`,
-							},
-						],
-						details: { error: errorMessage },
-					});
-				}
-			},
-		});
-
 	// ── subagent_resume tool ──
 	if (shouldRegister("subagent_resume"))
 		pi.registerTool({
 			name: "subagent_resume",
 			label: "Resume Subagent",
 			description:
-				"Resume a previous sub-agent session in a new multiplexer pane. " +
-				"IMPORTANT: Returns IMMEDIATELY — the resumed session runs asynchronously in the background. " +
+				"Resume a previous sub-agent session in a background process. " +
+				"IMPORTANT: Returns IMMEDIATELY — the resumed session runs asynchronously. " +
 				"Results are delivered later via a steer message. Do NOT fabricate or assume results. " +
 				"Use when a sub-agent was cancelled or needs follow-up work.",
 			promptSnippet:
-				"Resume a previous sub-agent session in a new multiplexer pane. " +
-				"IMPORTANT: Returns IMMEDIATELY — the resumed session runs asynchronously in the background. " +
+				"Resume a previous sub-agent session in a background process. " +
+				"IMPORTANT: Returns IMMEDIATELY — the resumed session runs asynchronously. " +
 				"Results are delivered later via a steer message. Do NOT fabricate or assume results. " +
 				"Use when a sub-agent was cancelled or needs follow-up work.",
 			parameters: Type.Object({
@@ -4041,11 +4094,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 					};
 				}
 
-				const explicitMode = isResumeMode(params.mode) ? params.mode : undefined;
-				const metadata = resolveResumeLaunchMetadata(sessionFile, explicitMode);
-				if (metadata.mode === "interactive" && !isMuxAvailable()) {
-					return muxUnavailableResult("subagents");
-				}
+				// All resumes are background now
+				const metadata = resolveResumeLaunchMetadata(sessionFile, "background");
 
 				const entryCountBefore = getEntryCount(sessionFile);
 				const subagentDonePath = join(
@@ -4072,7 +4122,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 					name,
 					task: task ?? "resumed session",
 					agent: metadata.agent,
-					mode: metadata.mode,
+					mode: "background",
 					executionState: "running",
 					deliveryState: "detached",
 					parentClosePolicy: metadata.parentClosePolicy ?? "terminate",
@@ -4084,55 +4134,31 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 					launchEntryCount: entryCountBefore,
 				};
 
-				if (metadata.mode === "background") {
-					const invocation = getPiInvocation([...buildResumePiArgs(sessionFile, "background"), ...extensionArgs]);
-					const child = spawn(invocation.command, invocation.args, {
-						detached: true,
-						stdio: ["pipe", "pipe", "pipe"],
-						env: getSubagentChildProcessEnv(invocation, resumeEnvVars),
-					});
-					if (task) child.stdin?.end(task);
-					else child.stdin?.end();
-					child.unref();
-					running.childProcess = child;
-					const rememberTail = (current: string | undefined, chunk: Buffer | string) =>
-						`${current ?? ""}${chunk.toString()}`.slice(-4000);
-					child.stdout?.on("data", (chunk) => {
-						running.stdoutTail = rememberTail(running.stdoutTail, chunk);
-					});
-					child.stderr?.on("data", (chunk) => {
-						running.stderrTail = rememberTail(running.stderrTail, chunk);
-					});
-				} else {
-					const surface = createSurface(name);
-					await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
-					const doneSentinelFile = getDoneSentinelFile(sessionFile, id);
-					const parts = getPiShellParts(buildResumePiArgs(sessionFile, "interactive"));
-					for (const arg of extensionArgs) parts.push(shellEscape(arg));
-					resumeEnvVars.PI_SUBAGENT_SURFACE = surface;
-					const resumeEnvPrefix = Object.entries(resumeEnvVars)
-						.map(([key, value]) => `${key}=${shellEscape(value)}`)
-						.join(" ") + " ";
-					const command = `${resumeEnvPrefix}${parts.join(" ")}; printf '__SUBAGENT_DONE_'${exitStatusVar()}'__\\n' | tee ${shellEscape(doneSentinelFile)}`;
-					sendShellCommand(surface, command);
-					if (task) {
-						await new Promise<void>((resolve) => setTimeout(resolve, Math.max(3000, getShellReadyDelayMs())));
-						sendCommand(surface, "");
-						await new Promise<void>((resolve) => setTimeout(resolve, 500));
-						sendCommand(surface, task);
-					}
-					running.surface = surface;
-					running.doneSentinelFile = doneSentinelFile;
-				}
+				const invocation = getPiInvocation([...buildResumePiArgs(sessionFile, "background"), ...extensionArgs]);
+				const child = spawn(invocation.command, invocation.args, {
+					detached: true,
+					stdio: ["pipe", "pipe", "pipe"],
+					env: getSubagentChildProcessEnv(invocation, resumeEnvVars),
+				});
+				if (task) child.stdin?.end(task);
+				else child.stdin?.end();
+				child.unref();
+				running.childProcess = child;
+				const rememberTail = (current: string | undefined, chunk: Buffer | string) =>
+					`${current ?? ""}${chunk.toString()}`.slice(-4000);
+				child.stdout?.on("data", (chunk) => {
+					running.stdoutTail = rememberTail(running.stdoutTail, chunk);
+				});
+				child.stderr?.on("data", (chunk) => {
+					running.stderrTail = rememberTail(running.stderrTail, chunk);
+				});
 
 				runningSubagents.set(id, running);
 				startWidgetRefresh();
 
 				const watcherAbort = new AbortController();
 				running.abortController = watcherAbort;
-				running.completionPromise = metadata.mode === "background"
-					? watchBackgroundSubagent(running, AbortSignal.any([watcherAbort.signal, getModuleAbortSignal()]))
-					: watchSubagent(running, AbortSignal.any([watcherAbort.signal, getModuleAbortSignal()]));
+				running.completionPromise = watchBackgroundSubagent(running, AbortSignal.any([watcherAbort.signal, getModuleAbortSignal()]));
 				wireSubagentSteerBack(pi, running, running.completionPromise);
 
 				return {

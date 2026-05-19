@@ -101,6 +101,8 @@ import {
   getTerminalAssistantSummaryForTest,
   getTerminalAssistantSummaryAfterLaunchForTest,
   shouldReapStableTerminalSummaryForTest,
+  expandEnvTildeForTest,
+  parseEnvFrontmatterForTest,
 } from "../src/subagents/index.ts";
 import {
   getArtifactProjectName,
@@ -1213,6 +1215,58 @@ describe("subagents/index.ts helpers", () => {
         "https://example.com/ext.ts",
       ],
     );
+  });
+
+  it("reads env from frontmatter in three block styles", () => {
+    // Inline single-line map
+    assert.deepEqual(parseEnvFrontmatterForTest("env: KEY=val, KEY2=val2"), {
+      KEY: "val",
+      KEY2: "val2",
+    });
+
+    // Multi-line block
+    assert.deepEqual(
+      parseEnvFrontmatterForTest("env:\n  KEY=val\n  KEY2=val2"),
+      { KEY: "val", KEY2: "val2" },
+    );
+
+    // Pipe block with comments and blank lines
+    assert.deepEqual(
+      parseEnvFrontmatterForTest("env: |\n  KEY=val\n  # comment\n  KEY2=val2"),
+      { KEY: "val", KEY2: "val2" },
+    );
+
+    // Empty / no env block
+    assert.equal(parseEnvFrontmatterForTest("name: foo\nmodel: bar"), undefined);
+  });
+
+  it("expands tilde in env values", () => {
+    const home = homedir();
+    assert.equal(expandEnvTildeForTest("~"), home);
+    assert.equal(expandEnvTildeForTest("~/foo/bar"), join(home, "foo", "bar"));
+    // Backslash style is preserved literally on non-Windows platforms
+    assert.equal(expandEnvTildeForTest("~\\foo").startsWith(home), true);
+    assert.equal(expandEnvTildeForTest("/usr/local"), "/usr/local");
+    assert.equal(expandEnvTildeForTest("no-tilde-here"), "no-tilde-here");
+  });
+
+  it("loads env through loadAgentDefaults and resolves tilde", () => {
+    const dir = createTestDir();
+    const configDir = join(dir, "agent-root");
+    const agentsDir = join(configDir, "agents");
+    mkdirSync(agentsDir, { recursive: true });
+    writeFileSync(
+      join(agentsDir, "tester.md"),
+      `---\nname: tester\nenv: |\n  PI_CODING_AGENT_DIR=~/subagent-config/.pi/agent\n  SOME_VAR=plain-value\n---\n\nYou are the tester.`,
+    );
+    process.env.PI_CODING_AGENT_DIR = configDir;
+
+    const defs = loadAgentDefaults("tester");
+    assert.ok(defs?.env);
+    assert.equal(defs?.env?.SOME_VAR, "plain-value");
+    const resolvedDir = defs?.env?.PI_CODING_AGENT_DIR;
+    assert.ok(resolvedDir);
+    assert.ok(resolvedDir.includes("subagent-config"));
   });
 
   it("reads skills from skills frontmatter only", () => {
@@ -3636,7 +3690,7 @@ describe("launch helpers", () => {
     );
   });
 
-  it("registers set_tab_title only when explicitly enabled", () => {
+  it("no longer registers set_tab_title (removed with interactive mode)", () => {
     const tools = new Map<string, any>();
     delete process.env.PI_SUBAGENT_ENABLE_SET_TAB_TITLE;
 
@@ -3664,7 +3718,7 @@ describe("launch helpers", () => {
         return definition;
       },
     } as any);
-    assert.equal(tools.has("set_tab_title"), true);
+    assert.equal(tools.has("set_tab_title"), false);
   });
 });
 

@@ -71,6 +71,18 @@ function describeActivity(toolNames: string[], responseText?: string): string {
 	return preview || "thinking…";
 }
 
+function buildModelLabel(model: string, provider?: string): string {
+	if (!model) return "";
+	return provider && !model.startsWith(`${provider}/`)
+		? `${provider}/${model}`
+		: model;
+}
+
+function renderModelBadge(theme: WidgetThemeLike, agent: RunningSubagent): string {
+	if (!agent.modelLabel) return "";
+	return theme.fg("muted", ` ${agent.modelLabel}`);
+}
+
 function renderAgentBadge(theme: WidgetThemeLike, agent: RunningSubagent): string {
 	const label = agent.agent ?? "subagent";
 	if (agent.deliveryState === "detached") {
@@ -218,6 +230,11 @@ export class SubagentWidgetManager {
 	private refreshRunningSubagentState(agent: RunningSubagent): void {
 		agent.taskPreview = firstNonEmptyLine(agent.title ?? agent.task, 46);
 
+		// Set modelLabel from launch-time info if not yet resolved from session data
+		if (!agent.modelLabel && agent.launchModel) {
+			agent.modelLabel = buildModelLabel(agent.launchModel, agent.launchProvider);
+		}
+
 		try {
 			if (!existsSync(agent.sessionFile)) return;
 
@@ -309,6 +326,11 @@ export class SubagentWidgetManager {
 				: "";
 
 			const contextSource = lastAssistantWithUsage ?? lastAssistant;
+			const resolvedModel = contextSource?.model ?? agent.launchModel;
+			if (resolvedModel) {
+				const resolvedProvider = contextSource?.provider ?? agent.launchProvider;
+				agent.modelLabel = buildModelLabel(resolvedModel, resolvedProvider);
+			}
 			const stopReason = lastAssistant?.stopReason;
 			const terminalActivity =
 				stopReason === "aborted"
@@ -345,7 +367,7 @@ export class SubagentWidgetManager {
 
 		const width = tui?.terminal?.columns ?? 80;
 		const spinner = SPINNER[this.widgetFrame % SPINNER.length] ?? "●";
-		const runningCount = agents.filter((agent) => (agent.pendingToolCount ?? 0) > 0).length;
+		const runningCount = agents.filter((agent) => agent.executionState === "running").length;
 		const oldestStartTime = Math.min(...agents.map((agent) => agent.startTime));
 		const lines: string[] = [
 			theme.fg("accent", "●") +
@@ -377,7 +399,7 @@ export class SubagentWidgetManager {
 
 			const header =
 				theme.fg("dim", connector) +
-				` ${theme.fg("accent", spinner)} ${theme.bold(agent.name)} ${renderAgentBadge(theme, agent)}` +
+				` ${theme.fg("accent", spinner)} ${theme.bold(agent.name)} ${renderAgentBadge(theme, agent)}${renderModelBadge(theme, agent)}` +
 				(stats.length > 0
 					? ` ${theme.fg("dim", "·")} ${theme.fg("dim", stats.join(" · "))}`
 					: "");

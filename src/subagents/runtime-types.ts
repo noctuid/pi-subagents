@@ -13,11 +13,12 @@ export interface SubagentParamsInput {
 	agent: string;
 	systemPrompt?: string;
 	model?: string;
+	provider?: string;
+	modelOverride?: boolean;
 	skills?: string;
 	tools?: string;
 	cwd?: string;
 	fork?: boolean;
-	background?: boolean;
 	async?: boolean;
 	blocking?: boolean;
 	parentClosePolicy?: ParentClosePolicy;
@@ -99,6 +100,9 @@ export interface RunningSubagent {
 	totalTokens?: number;
 	modelContextWindow?: number;
 	contextLabel?: string;
+	modelLabel?: string;
+	launchModel?: string;
+	launchProvider?: string;
 	activity?: string;
 	taskPreview?: string;
 	lastAssistantText?: string;

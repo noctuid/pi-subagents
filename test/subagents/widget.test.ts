@@ -116,4 +116,165 @@ describe("widget manager direct module tests", () => {
 
     assert.equal(running.contextLabel, "100.0%/100 ctx");
   });
+
+  it("shows model label from launch-time info", () => {
+    const running: RunningSubagent = {
+      id: "child-model",
+      name: "Research",
+      agent: "researcher",
+      task: "Check model",
+      mode: "background",
+      executionState: "running",
+      deliveryState: "detached",
+      parentClosePolicy: "terminate",
+      blocking: false,
+      async: true,
+      startTime: Date.now(),
+      sessionFile: "/tmp/child-model.jsonl",
+      launchModel: "claude-sonnet-4-20250514",
+      launchProvider: "anthropic",
+    };
+
+    const widget = new SubagentWidgetManager(() => [running]);
+    (widget as any).refreshRunningSubagentState(running);
+
+    assert.equal(running.modelLabel, "anthropic/claude-sonnet-4-20250514");
+
+    const lines = widget.renderForTest(120).join("\n");
+    assert.match(lines, /anthropic\/claude-sonnet-4-20250514/);
+  });
+
+  it("shows model label from session data", () => {
+    const dir = mkdtempSync(join(tmpdir(), "widget-test-"));
+    const sessionFile = join(dir, "child-model-session.jsonl");
+    writeFileSync(
+      sessionFile,
+      `${JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "openrouter",
+          model: "openrouter/deepseek-v3",
+          usage: { totalTokens: 50 },
+          content: [{ type: "text", text: "Done" }],
+        },
+      })}\n`,
+    );
+
+    const running: RunningSubagent = {
+      id: "child-model-session",
+      name: "Research",
+      agent: "researcher",
+      task: "Check model",
+      mode: "background",
+      executionState: "running",
+      deliveryState: "detached",
+      parentClosePolicy: "terminate",
+      blocking: false,
+      async: true,
+      startTime: Date.now(),
+      sessionFile,
+    };
+
+    const widget = new SubagentWidgetManager(() => [running]);
+    (widget as any).refreshRunningSubagentState(running);
+
+    assert.equal(running.modelLabel, "openrouter/deepseek-v3");
+
+    const lines = widget.renderForTest(120).join("\n");
+    assert.match(lines, /openrouter\/deepseek-v3/);
+  });
+
+  it("does not show model label when no model info is available", () => {
+    const running: RunningSubagent = {
+      id: "child-nomodel",
+      name: "Research",
+      agent: "researcher",
+      task: "No model",
+      mode: "background",
+      executionState: "running",
+      deliveryState: "detached",
+      parentClosePolicy: "terminate",
+      blocking: false,
+      async: true,
+      startTime: Date.now(),
+      sessionFile: "/tmp/child-nomodel.jsonl",
+    };
+
+    const widget = new SubagentWidgetManager(() => [running]);
+    (widget as any).refreshRunningSubagentState(running);
+
+    assert.equal(running.modelLabel, undefined);
+
+    const lines = widget.renderForTest(120).join("\n");
+    // Should still render the agent badge but no model
+    assert.match(lines, /\[researcher\]/);
+    assert.doesNotMatch(lines, /undefined/);
+  });
+
+  it("deduplicates provider prefix when model already includes it", () => {
+    const running: RunningSubagent = {
+      id: "child-dedup",
+      name: "Research",
+      agent: "researcher",
+      task: "Dedup test",
+      mode: "background",
+      executionState: "running",
+      deliveryState: "detached",
+      parentClosePolicy: "terminate",
+      blocking: false,
+      async: true,
+      startTime: Date.now(),
+      sessionFile: "/tmp/child-dedup.jsonl",
+      launchModel: "anthropic/claude-sonnet-4-20250514",
+      launchProvider: "anthropic",
+    };
+
+    const widget = new SubagentWidgetManager(() => [running]);
+    (widget as any).refreshRunningSubagentState(running);
+
+    // Should not produce anthropic/anthropic/claude-sonnet-4-20250514
+    assert.equal(running.modelLabel, "anthropic/claude-sonnet-4-20250514");
+  });
+
+  it("prefers session data over launch-time model info", () => {
+    const dir = mkdtempSync(join(tmpdir(), "widget-test-"));
+    const sessionFile = join(dir, "child-override.jsonl");
+    writeFileSync(
+      sessionFile,
+      `${JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          provider: "openrouter",
+          model: "openrouter/deepseek-v3",
+          usage: { totalTokens: 50 },
+          content: [{ type: "text", text: "Done" }],
+        },
+      })}\n`,
+    );
+
+    const running: RunningSubagent = {
+      id: "child-override",
+      name: "Research",
+      agent: "researcher",
+      task: "Override test",
+      mode: "background",
+      executionState: "running",
+      deliveryState: "detached",
+      parentClosePolicy: "terminate",
+      blocking: false,
+      async: true,
+      startTime: Date.now(),
+      sessionFile,
+      launchModel: "claude-sonnet-4-20250514",
+      launchProvider: "anthropic",
+    };
+
+    const widget = new SubagentWidgetManager(() => [running]);
+    (widget as any).refreshRunningSubagentState(running);
+
+    // Session data should win over launch-time model
+    assert.equal(running.modelLabel, "openrouter/deepseek-v3");
+  });
 });
